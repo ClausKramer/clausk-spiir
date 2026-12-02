@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { getBankAccounts, deleteBankAccount, renameBankAccount, importCsv, syncAll, refreshBalance, type BankAccount, type ImportCsvResult } from '../api/accounts'
+import { getBankAccounts, deleteBankAccount, renameBankAccount, importCsv, syncAll, refreshBalance, type BankAccount, type ImportCsvResult, type SyncFailure } from '../api/accounts'
 import { recategorize } from '../api/transactions'
 import { syncDefaultCategories, clearLearnedRules } from '../api/categories'
 import { DuplicatesDialog } from '../components/DuplicatesDialog'
@@ -17,6 +17,7 @@ export function AccountsPage() {
   // Every maintenance action reports the same shape of result — "here's what changed" — so they
   // share one banner rather than each owning a slot that's empty most of the time.
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [syncFailures, setSyncFailures] = useState<SyncFailure[]>([])
   const [findingDuplicates, setFindingDuplicates] = useState(false)
 
   const accountNameById = new Map(accounts.map((a) => [a.id, a.name]))
@@ -39,8 +40,14 @@ export function AccountsPage() {
     onSuccess: (result) => {
       refreshAll()
       setStatusMessage(result.message)
+      // Per-account reasons, kept out of the neutral status banner: a refused bank is not the
+      // same kind of news as "added 12 transactions", and the old code showed neither.
+      setSyncFailures(result.failures ?? [])
     },
-    onError: () => setStatusMessage('Sync failed. Please try again.'),
+    onError: () => {
+      setStatusMessage('Sync failed. Please try again.')
+      setSyncFailures([])
+    },
   })
 
   // Sync defaults first, then recategorize — new categories are useless to the engine until they
@@ -84,6 +91,37 @@ export function AccountsPage() {
       />
 
       {statusMessage && <Notice onDismiss={() => setStatusMessage(null)}>{statusMessage}</Notice>}
+
+      {/* Kept out of the neutral status Notice above: a refused bank is not the same kind of news
+          as "added 12 transactions", and before this neither was shown at all. */}
+      {syncFailures.length > 0 && (
+        <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300" role="alert">
+          <div className="flex items-start justify-between gap-3">
+            <p className="font-medium">
+              {syncFailures.length} account{syncFailures.length === 1 ? '' : 's'} did not sync
+            </p>
+            <button
+              onClick={() => setSyncFailures([])}
+              className="shrink-0 px-1 text-red-400 hover:text-red-200"
+              aria-label="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+            {syncFailures.map((f) => (
+              <li key={f.accountId}>
+                <span className="font-medium">{f.name}</span> — {f.reason}
+              </li>
+            ))}
+          </ul>
+          {syncFailures.some((f) => f.consentExpired) && (
+            <Link to="/accounts/connect" className={`${BUTTON_SMALL} mt-2`}>
+              Reconnect bank
+            </Link>
+          )}
+        </div>
+      )}
 
       {isLoading ? (
         <Spinner large />
@@ -171,6 +209,65 @@ export function AccountsPage() {
         />
       )}
     </div>
+  )
+}
+
+// How many days ahead of expiry to start warning. Banks generally serve full transaction history
+// only shortly after consent is granted, so a lapse noticed after the fact costs history that
+// can't be re-fetched — the warning has to arrive with time to act on it.
+const CONSENT_WARNING_DAYS = 14
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+type ConsentState =
+  | { kind: 'unknown' }
+  | { kind: 'expired' }
+  | { kind: 'expiring'; days: number }
+  | { kind: 'ok'; days: number }
+
+// 'Expired' from the server wins over the date: it is written when a bank actually refused a
+// read, which happens before the recorded expiry if the consent was revoked or the bank password
+// changed. An account with no recorded consent reports 'unknown' rather than 'ok', because not
+// knowing is not the same as being fine.
+function consentState(account: BankAccount): ConsentState {
+  if (account.consentStatus === 'Expired') return { kind: 'expired' }
+  if (!account.consentExpiresAt) return { kind: 'unknown' }
+
+  const days = Math.floor((new Date(account.consentExpiresAt).getTime() - Date.now()) / DAY_MS)
+  if (days < 0) return { kind: 'expired' }
+  if (days <= CONSENT_WARNING_DAYS) return { kind: 'expiring', days }
+  return { kind: 'ok', days }
+}
+
+// Shown only when there is something to say. A healthy consent with weeks left gets no badge —
+// a row that always carries a status trains you to stop reading it.
+function ConsentBadge({ account }: { account: BankAccount }) {
+  const state = consentState(account)
+  if (state.kind === 'ok') return null
+
+  if (state.kind === 'unknown') {
+    return (
+      <p className="text-xs text-slate-400" title="This account was connected before consent expiry was recorded, so its expiry date is unknown. Reconnecting records it.">
+        Consent expiry unknown
+      </p>
+    )
+  }
+
+  if (state.kind === 'expired') {
+    return (
+      <p className="mt-1 text-xs font-medium text-red-300">
+        Bank consent expired — transactions will not sync until you{' '}
+        <Link to="/accounts/connect" className="underline underline-offset-2 hover:text-red-200">reconnect</Link>.
+      </p>
+    )
+  }
+
+  return (
+    <p className="mt-1 text-xs font-medium text-amber-300">
+      Bank consent expires in {state.days} day{state.days === 1 ? '' : 's'} —{' '}
+      <Link to="/accounts/connect" className="underline underline-offset-2 hover:text-amber-200">reconnect</Link> before
+      it lapses to keep syncing.
+    </p>
   )
 }
 
@@ -335,6 +432,7 @@ function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onD
               : 'Never synced'}
           </p>
           <AccountBalance account={account} />
+          <ConsentBadge account={account} />
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <input

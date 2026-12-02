@@ -75,6 +75,11 @@ public static class AccountEndpoints
             a.BalanceType,
             a.BalanceReferenceDate,
             a.BalanceFetchedAt,
+            // What this account's consent is doing, so a lapse is visible before a sync fails.
+            // consentStatus is sent as its name rather than the enum's number: the client should
+            // not have to know that 2 means Expired.
+            a.ConsentExpiresAt,
+            consentStatus = a.ConsentStatus?.ToString(),
         }));
     }
 
@@ -87,6 +92,7 @@ public static class AccountEndpoints
     private static async Task<IResult> RefreshBalance(
         Guid id,
         BankAccountRepository bankAccounts,
+        RequisitionRepository requisitions,
         IEnableBankingClient eb,
         ICurrentUser currentUser,
         CancellationToken ct)
@@ -102,12 +108,14 @@ public static class AccountEndpoints
         }
         catch (Exception ex)
         {
-            // Consent lapses after 90 days and the bank then refuses the read. Saying so beats a
-            // bare 502, because the fix is to reconnect the account rather than to retry.
-            return TypedResults.Problem(
-                $"Could not read the balance from the bank: {ex.Message} "
-                + "If the account's consent has expired, reconnect it and try again.",
-                statusCode: 502);
+            // A refusal is recorded against the connection here as well as in sync, so whichever
+            // call hits it first is the one that makes the lapse visible on the accounts page.
+            if (ConsentFailure.IsConsentRejection(ex) && account.RequisitionId is { } requisitionId)
+                await requisitions.MarkExpiredAsync(userId, requisitionId, DateTime.UtcNow, ct);
+
+            // Names the fix rather than the status code: a lapsed consent is only resolved by
+            // reconnecting, while an unreachable bank is resolved by waiting.
+            return TypedResults.Problem(ConsentFailure.Describe(ex), statusCode: 502);
         }
 
         if (balance is null)
@@ -200,11 +208,26 @@ public static class AccountEndpoints
 
         var now = DateTime.UtcNow;
         var created = new List<object>();
+        var relinked = 0;
+
+        // What the bank granted, or the window we asked for when it didn't say. Recorded so the
+        // accounts page can warn before access lapses instead of the first failed sync being the
+        // only notice — and banks generally serve full history only shortly after consent, so a
+        // lapse noticed late costs transactions that can't be re-fetched.
+        var consentExpiresAt = session.ConsentExpiresAt?.UtcDateTime
+                               ?? now.Add(EnableBankingClient.ConsentWindow);
 
         foreach (var ebAccount in session.Accounts)
         {
-            var existing = await bankAccounts.ExistsByExternalIdAsync(userId, ebAccount.Uid, ct);
-            if (existing) continue;
+            // Reconnecting returns the same account uids. The account already exists, so there is
+            // nothing to create — but it must be pointed at the new connection, or reconnecting
+            // would leave it tied to the dead one and still showing as expired.
+            if (await bankAccounts.ExistsByExternalIdAsync(userId, ebAccount.Uid, ct))
+            {
+                if (await bankAccounts.RelinkToRequisitionAsync(userId, ebAccount.Uid, requisition.Id, ct))
+                    relinked++;
+                continue;
+            }
 
             var account = new BankAccount
             {
@@ -215,14 +238,23 @@ public static class AccountEndpoints
                 Name = ebAccount.Name ?? ebAccount.Iban ?? ebAccount.Uid,
                 Currency = ebAccount.Currency,
                 CreatedAt = now,
+                RequisitionId = requisition.Id,
             };
             await bankAccounts.InsertAsync(account, ct);
             created.Add(new { account.Id, account.Name, account.Iban, account.Currency });
         }
 
-        await requisitions.UpdateStatusAsync(requisition.Id, RequisitionStatus.Linked, now, ct);
+        await requisitions.MarkLinkedAsync(requisition.Id, session.SessionId, consentExpiresAt, now, ct);
 
-        return TypedResults.Ok(new { accounts = created, count = created.Count });
+        return TypedResults.Ok(new
+        {
+            accounts = created,
+            count = created.Count,
+            // Reconnecting an existing bank reports 0 new accounts, which on its own reads like
+            // nothing happened. The reconnected count is what actually mattered.
+            reconnected = relinked,
+            consentExpiresAt,
+        });
     }
 
     private static async Task<IResult> RenameAccount(

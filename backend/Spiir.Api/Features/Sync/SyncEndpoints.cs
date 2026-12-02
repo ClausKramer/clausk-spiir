@@ -30,6 +30,7 @@ public static class SyncEndpoints
     private static async Task<IResult> SyncAll(
         BankAccountRepository bankAccounts,
         TransactionRepository transactions,
+        RequisitionRepository requisitions,
         IEnableBankingClient eb,
         ICategorizationEngine categorizer,
         ICurrentUser currentUser,
@@ -45,6 +46,13 @@ public static class SyncEndpoints
         var logger = loggerFactory.CreateLogger("Sync");
         var now = DateTime.UtcNow;
         int synced = 0, skipped = 0, totalNew = 0, balancesUpdated = 0;
+
+        // Failures used to be logged and then dropped, so a sync where every account was refused
+        // returned the same "Synced 0 account(s), added 0 transaction(s)" as a sync that simply
+        // found nothing new. Collecting them is what makes a broken connection visible without
+        // reading the server log.
+        var failures = new List<object>();
+        var consentLapsed = 0;
 
         foreach (var account in accounts)
         {
@@ -140,6 +148,25 @@ public static class SyncEndpoints
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to sync account {Id}", account.Id);
+
+                var rejected = ConsentFailure.IsConsentRejection(ex);
+                if (rejected)
+                {
+                    consentLapsed++;
+                    // Record it against the connection, so the accounts page can say so before
+                    // the next sync is attempted. Only a Linked connection moves to Expired, so
+                    // re-running a failing sync doesn't churn the row.
+                    if (account.RequisitionId is { } requisitionId)
+                        await requisitions.MarkExpiredAsync(userId, requisitionId, now, ct);
+                }
+
+                failures.Add(new
+                {
+                    accountId = account.Id,
+                    account.Name,
+                    reason = ConsentFailure.Describe(ex),
+                    consentExpired = rejected,
+                });
             }
         }
 
@@ -149,6 +176,16 @@ public static class SyncEndpoints
         if (excludedPlanned > 0)
             logger.LogInformation("Excluded {Count} planned entries superseded by their settled copy.", excludedPlanned);
 
+        // A failure leads the message rather than trailing it: when nothing synced, "Synced 0
+        // account(s)" is not the headline — the reason is.
+        var message = failures.Count > 0 && synced == 0
+            ? $"Could not sync {failures.Count} account(s)."
+              + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "")
+            : $"Synced {synced} account(s), added {totalNew} transaction(s)."
+              + (failures.Count > 0 ? $" {failures.Count} account(s) failed." : "")
+              + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "")
+              + (excludedPlanned > 0 ? $" Excluded {excludedPlanned} planned payment(s) now settled." : "");
+
         return TypedResults.Ok(new
         {
             synced,
@@ -156,8 +193,10 @@ public static class SyncEndpoints
             newTransactions = totalNew,
             balancesUpdated,
             excludedPlanned,
-            message = $"Synced {synced} account(s), added {totalNew} transaction(s)."
-                      + (excludedPlanned > 0 ? $" Excluded {excludedPlanned} planned payment(s) now settled." : ""),
+            failed = failures.Count,
+            consentExpired = consentLapsed,
+            failures,
+            message,
         });
     }
 }

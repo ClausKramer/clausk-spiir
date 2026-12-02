@@ -6,7 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **A sync that failed completely looked exactly like one that found nothing new.** Each account's
+  exception was logged server-side and then dropped, so `POST /sync` answered `"Synced 0
+  account(s), added 0 transaction(s)"` whether the bank had refused every read or there was simply
+  nothing to fetch. With consent lapsing silently after 90 days (below), the first symptom was
+  transactions quietly stopping, with nothing in the UI to say why. Sync now returns `failed`,
+  `consentExpired` and a `failures[]` carrying each account's name and reason, the message leads
+  with the failure when nothing synced, and the accounts page lists them with a Reconnect button.
+
 ### Added
+- **Bank consent expiry is tracked instead of guessed at.** A PSD2 consent is granted for a fixed
+  window — this app asks for 90 days — after which the bank refuses everything. Nothing recorded
+  that: the consent's `valid_until` was never stored, the session id from `POST /sessions` was
+  thrown away, and `RequisitionStatus.Expired` sat in the enum without a single line of code
+  assigning it. `Schema/0014_ConsentTracking.sql` adds `Requisitions.SessionId` and
+  `ConsentExpiresAt` plus `BankAccounts.RequisitionId`, and the accounts page now warns 14 days
+  ahead, or says the consent has expired and links to reconnect.
+  - **The expiry is read from the session, not from what we asked for.** A bank is free to grant a
+    shorter window, and a recorded date outliving the real one is the one kind of wrong that keeps
+    a reassuring badge up while every sync fails. The requested window is only the fallback for a
+    bank that reports none.
+  - **A refusal is told apart from an outage** (`ConsentFailure`). Only 401/403 counts as a lapsed
+    consent; a 400 does not, because Enable Banking also uses it for malformed requests and
+    sending someone off to reconnect over our own bug costs them history — banks generally serve
+    full history only shortly after consent is granted. Sync and `refresh-balance` share the
+    check, so whichever runs first records the lapse and both say the same thing about it.
+  - **`Expired` only ever replaces `Linked`**, so re-running a failing sync doesn't rewrite the row
+    each time, and a Pending or Failed connection isn't overwritten mid-sync.
+  - **Reconnecting re-links the accounts it already has.** Finalize returns the same account uids,
+    and the old code skipped them outright — which left a freshly reconnected account pointing at
+    the dead consent, still badged expired and still failing to sync. It now re-links them to the
+    new connection and reports how many, since a reconnect legitimately creates zero new accounts.
+  - An account connected before any of this reports "consent expiry unknown" rather than looking
+    healthy, because not knowing and being fine are different facts.
 - **The bank's own account balance.** Until now the app could not say what was actually in an
   account. Every "balance" on screen was `GetNetBalanceAsync` — a running sum of the transactions
   we hold — which is only ever as complete as the history the bank agreed to serve, hence the

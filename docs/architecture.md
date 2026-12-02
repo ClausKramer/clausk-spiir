@@ -103,6 +103,11 @@ interaction, so sync stays:
    gap inside sync rather than on every sync. `POST /accounts/{id}/refresh-balance` has no gap: the cap
    governs unattended polling, and that request is the account holder asking for their own balance.
    The read path is still local-only — the stored `BankAccounts.Balance` is what the UI shows.
+6. **Consent expires after ~90 days and that is now tracked** — `Requisitions.ConsentExpiresAt` /
+   `SessionId`, linked to accounts by `BankAccounts.RequisitionId`. Sync returns per-account
+   `failures[]` instead of logging and dropping them, `ConsentFailure` tells a 401/403 refusal apart
+   from an outage, and `RequisitionStatus.Expired` is set by whichever call first sees the refusal.
+   Reconnecting re-links existing accounts rather than skipping them.
 
 ## Azure deployment
 

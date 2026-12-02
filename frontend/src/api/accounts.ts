@@ -29,6 +29,13 @@ export interface BankAccount {
   // When it was read. Kept apart from the reference date so a figure fetched today that describes
   // yesterday is never shown as current.
   balanceFetchedAt?: string | null
+  // When this account's bank consent lapses. Absent for an account connected before consent was
+  // tracked — which is not the same as "fine", so the UI says it doesn't know rather than
+  // implying the consent is good.
+  consentExpiresAt?: string | null
+  // The connection's recorded state. 'Expired' is authoritative over the date above: it is set
+  // when a bank actually refused a read, which can happen earlier than the recorded expiry.
+  consentStatus?: 'Pending' | 'Linked' | 'Expired' | 'Failed' | null
 }
 
 export interface RefreshBalanceResult {
@@ -40,11 +47,24 @@ export interface RefreshBalanceResult {
   balanceFetchedAt: string
 }
 
+export interface SyncFailure {
+  accountId: string
+  name: string
+  // Already written for a person: names the fix rather than the HTTP status.
+  reason: string
+  consentExpired: boolean
+}
+
 export interface SyncResult {
   synced: number
   skipped: number
   newTransactions: number
   balancesUpdated: number
+  // Accounts the bank refused or failed to serve. Previously these were logged server-side and
+  // dropped, so a sync where everything failed looked exactly like one that found nothing new.
+  failed: number
+  consentExpired: number
+  failures: SyncFailure[]
   message: string
 }
 
@@ -63,7 +83,12 @@ export async function connectBank(aspspName: string, aspspCountry: string): Prom
   return data
 }
 
-export async function finalizeConnection(ref: string, code: string): Promise<{ accounts: BankAccount[]; count: number }> {
+// Reconnecting an existing bank returns count 0 — the accounts already exist and are re-linked to
+// the new consent rather than created again, which is what `reconnected` counts.
+export async function finalizeConnection(
+  ref: string,
+  code: string,
+): Promise<{ accounts: BankAccount[]; count: number; reconnected: number; consentExpiresAt: string }> {
   const { data } = await client.post('/accounts/finalize', { ref, code })
   return data
 }

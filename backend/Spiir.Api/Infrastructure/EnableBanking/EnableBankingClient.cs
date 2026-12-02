@@ -25,10 +25,16 @@ public class EnableBankingClient(
         return resp?.Aspsps ?? [];
     }
 
+    /// <summary>
+    /// How long a consent is requested for. A bank may grant less, which is why the window the
+    /// session reports back is preferred over this; this is only the fallback when it reports none.
+    /// </summary>
+    public static readonly TimeSpan ConsentWindow = TimeSpan.FromDays(90);
+
     public async Task<string> StartAuthorizationAsync(string aspspName, string aspspCountry, string state, CancellationToken ct = default)
     {
         var http = AuthenticatedClient();
-        var validUntil = DateTimeOffset.UtcNow.AddDays(90).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        var validUntil = DateTimeOffset.UtcNow.Add(ConsentWindow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
         var body = new StartAuthRequest(
             new AccessDto(validUntil),
             new AspspRefDto(aspspName, aspspCountry),
@@ -54,7 +60,18 @@ public class EnableBankingClient(
         var accounts = session.Accounts
             .Select(a => new EnableBankingAccount(a.Uid, a.AccountId?.Iban, a.Name, a.Currency ?? "DKK"))
             .ToList();
-        return new EnableBankingSession(session.SessionId, accounts);
+
+        // Prefer what the bank says access runs until over what we asked for — a bank is free to
+        // grant a shorter window, and a recorded date that outlives the real one is the one kind
+        // of wrong that would keep the "consent is fine" badge up while every sync fails.
+        DateTimeOffset? consentExpiresAt = null;
+        if (DateTimeOffset.TryParse(
+                session.Access?.ValidUntil, CultureInfo.InvariantCulture, DateTimeStyles.None, out var validUntil))
+            consentExpiresAt = validUntil;
+        else if (session.Access?.ValidUntil is { Length: > 0 } unparsed)
+            logger.LogWarning("Could not parse consent valid_until '{Value}'; falling back to the requested window.", unparsed);
+
+        return new EnableBankingSession(session.SessionId, accounts, consentExpiresAt);
     }
 
     public async Task<IReadOnlyList<EnableBankingTransaction>> GetTransactionsAsync(

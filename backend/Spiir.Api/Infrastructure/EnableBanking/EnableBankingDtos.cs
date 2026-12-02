@@ -36,7 +36,14 @@ public record CreateSessionRequest(
 
 public record SessionResponse(
     [property: JsonPropertyName("session_id")] string SessionId,
-    [property: JsonPropertyName("accounts")] List<SessionAccountDto> Accounts);
+    [property: JsonPropertyName("accounts")] List<SessionAccountDto> Accounts,
+    // What the bank actually granted, which can be shorter than what POST /auth asked for.
+    // Nullable throughout: not every ASPSP echoes it, and the caller falls back to the requested
+    // window rather than inventing a date.
+    [property: JsonPropertyName("access")] SessionAccessDto? Access);
+
+public record SessionAccessDto(
+    [property: JsonPropertyName("valid_until")] string? ValidUntil);
 
 public record SessionAccountDto(
     [property: JsonPropertyName("uid")] string Uid,

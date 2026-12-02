@@ -40,7 +40,14 @@ public interface IEnableBankingClient
     Task<EnableBankingBalance?> GetBalanceAsync(string accountUid, CancellationToken ct = default);
 }
 
-public record EnableBankingSession(string SessionId, IReadOnlyList<EnableBankingAccount> Accounts);
+/// <param name="ConsentExpiresAt">
+/// When access lapses, as the bank reported it. Null when the ASPSP didn't say — the caller then
+/// falls back to the window that was requested rather than inventing a date.
+/// </param>
+public record EnableBankingSession(
+    string SessionId,
+    IReadOnlyList<EnableBankingAccount> Accounts,
+    DateTimeOffset? ConsentExpiresAt);
 public record EnableBankingAccount(string Uid, string? Iban, string? Name, string Currency);
 public record EnableBankingTransaction(string TransactionId, DateOnly BookingDate, decimal Amount, string Currency, string Description);
 

@@ -158,6 +158,33 @@ GoCardless's — and the connect flow has one fewer round trip: `POST /auth` ret
 (no separate "requisition" polling step), the user completes consent at their bank, and the callback's
 `code` query param is exchanged via `POST /sessions` for the account list.
 
+### Consent expiry and sync failures
+
+A PSD2 consent is granted for a fixed window (`EnableBankingClient.ConsentWindow`, 90 days) and
+the bank then refuses every read. The expiry is recorded on `Requisitions`
+(`Schema/0014_ConsentTracking.sql`: `SessionId`, `ConsentExpiresAt`), and `BankAccounts.RequisitionId`
+links an account to the connection it came in through.
+
+- **Sync reports failures; it must never swallow them.** `POST /sync` returns `failed`,
+  `consentExpired` and a `failures[]` of `{accountId, name, reason, consentExpired}`, and the
+  message leads with the failure when nothing synced. Before this, a sync where every account was
+  refused returned the same `"Synced 0 account(s), added 0 transaction(s)"` as a sync that found
+  nothing new — a silent total failure. Don't reintroduce a bare `catch`-and-log here.
+- **401/403 only means "consent lapsed"** (`ConsentFailure.IsConsentRejection`). A 400 is *not*
+  treated as a lapse — Enable Banking also uses it for malformed requests, and telling the user to
+  reconnect over our own bug costs them history, since banks serve full history only shortly after
+  consent. Both sync and `refresh-balance` go through `ConsentFailure` so they agree.
+- **`RequisitionStatus.Expired` is now actually set**, by whichever call first sees a refusal.
+  `MarkExpiredAsync` only moves `Linked` → `Expired`, so retrying a failing sync doesn't churn the
+  row. The stored status is authoritative over the date: a consent can be revoked early.
+- **Reconnecting re-links; it doesn't re-create.** Finalize returns the same account uids, so
+  `RelinkToRequisitionAsync` points existing accounts at the new connection. Skipping them (the
+  old behaviour) left a reconnected account tied to the dead consent and still failing.
+- **The expiry comes from the session, not from what we asked for** — a bank may grant less, and a
+  recorded date outliving the real one would keep a healthy badge up while every sync failed.
+- The accounts page warns `CONSENT_WARNING_DAYS` (14) ahead, and reports "expiry unknown" rather
+  than "fine" for accounts connected before this was tracked.
+
 ### Account balances
 
 The bank's own balance is stored on `BankAccounts` (`Schema/0013_AccountBalances.sql`:

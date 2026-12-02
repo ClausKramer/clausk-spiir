@@ -176,15 +176,34 @@ public static class SyncEndpoints
         if (excludedPlanned > 0)
             logger.LogInformation("Excluded {Count} planned entries superseded by their settled copy.", excludedPlanned);
 
-        // A failure leads the message rather than trailing it: when nothing synced, "Synced 0
-        // account(s)" is not the headline — the reason is.
-        var message = failures.Count > 0 && synced == 0
-            ? $"Could not sync {failures.Count} account(s)."
-              + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "")
-            : $"Synced {synced} account(s), added {totalNew} transaction(s)."
-              + (failures.Count > 0 ? $" {failures.Count} account(s) failed." : "")
-              + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "")
-              + (excludedPlanned > 0 ? $" Excluded {excludedPlanned} planned payment(s) now settled." : "");
+        // Every zero result has to name its own reason. There are three of them — nothing was
+        // asked, nothing was returned, or the bank refused — and reporting the count alone made
+        // them one sentence: "Synced 0 account(s), added 0 transaction(s)" read identically
+        // whether every account was inside the minimum gap or every bank had refused. Surfacing
+        // the failures (above) only fixed half of that; the skip needs saying too, because "too
+        // soon to ask again" and "the connection is dead" demand opposite responses.
+        string message;
+        if (failures.Count == 0 && synced == 0 && skipped > 0)
+        {
+            message = $"Nothing to do — {skipped} account(s) were synced less than "
+                      + $"{MinSyncGap.TotalHours:0} hours ago, so the bank was not asked again. "
+                      + "\"Fetch full history\" ignores that gap.";
+        }
+        else if (failures.Count > 0 && synced == 0)
+        {
+            // A failure leads rather than trails: when nothing synced, the count is not the
+            // headline, the reason is.
+            message = $"Could not sync {failures.Count} account(s)."
+                      + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "");
+        }
+        else
+        {
+            message = $"Synced {synced} account(s), added {totalNew} transaction(s)."
+                      + (skipped > 0 ? $" Skipped {skipped} synced recently." : "")
+                      + (failures.Count > 0 ? $" {failures.Count} account(s) failed." : "")
+                      + (consentLapsed > 0 ? $" {consentLapsed} need(s) reconnecting." : "")
+                      + (excludedPlanned > 0 ? $" Excluded {excludedPlanned} planned payment(s) now settled." : "");
+        }
 
         return TypedResults.Ok(new
         {

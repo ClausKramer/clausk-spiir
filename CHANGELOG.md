@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   transactions quietly stopping, with nothing in the UI to say why. Sync now returns `failed`,
   `consentExpired` and a `failures[]` carrying each account's name and reason, the message leads
   with the failure when nothing synced, and the accounts page lists them with a Reconnect button.
+  Skips are named too: every account inside the 5-hour minimum gap also produced
+  `"Synced 0 account(s), added 0 transaction(s)"`, so surfacing only the failures left two of the
+  three zero cases sharing one sentence. Each now says which it was, since "too soon to ask again"
+  and "the connection is dead" call for opposite responses.
 
 ### Added
 - **Bank consent expiry is tracked instead of guessed at.** A PSD2 consent is granted for a fixed

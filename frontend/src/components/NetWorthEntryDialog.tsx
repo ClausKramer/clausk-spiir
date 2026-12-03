@@ -136,7 +136,9 @@ export function NetWorthEntryDialog({ year: initialYear, month: initialMonth, on
                   }
                 >
                   use {kr(item.suggestedValue)}
-                  {item.suggestedSource === 'bank' && <span className="text-slate-500"> (bank)</span>}
+                  {/* Not dimmed below its parent: which source a figure came from is the point of
+                      the label, not a footnote to it. */}
+                  {item.suggestedSource === 'bank' && <span className="text-slate-400"> (bank)</span>}
                 </button>
               </>
             )}

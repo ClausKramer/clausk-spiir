@@ -25,10 +25,16 @@ public class EnableBankingClient(
         return resp?.Aspsps ?? [];
     }
 
+    /// <summary>
+    /// How long a consent is requested for. A bank may grant less, which is why the window the
+    /// session reports back is preferred over this; this is only the fallback when it reports none.
+    /// </summary>
+    public static readonly TimeSpan ConsentWindow = TimeSpan.FromDays(90);
+
     public async Task<string> StartAuthorizationAsync(string aspspName, string aspspCountry, string state, CancellationToken ct = default)
     {
         var http = AuthenticatedClient();
-        var validUntil = DateTimeOffset.UtcNow.AddDays(90).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        var validUntil = DateTimeOffset.UtcNow.Add(ConsentWindow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
         var body = new StartAuthRequest(
             new AccessDto(validUntil),
             new AspspRefDto(aspspName, aspspCountry),
@@ -54,7 +60,18 @@ public class EnableBankingClient(
         var accounts = session.Accounts
             .Select(a => new EnableBankingAccount(a.Uid, a.AccountId?.Iban, a.Name, a.Currency ?? "DKK"))
             .ToList();
-        return new EnableBankingSession(session.SessionId, accounts);
+
+        // Prefer what the bank says access runs until over what we asked for — a bank is free to
+        // grant a shorter window, and a recorded date that outlives the real one is the one kind
+        // of wrong that would keep the "consent is fine" badge up while every sync fails.
+        DateTimeOffset? consentExpiresAt = null;
+        if (DateTimeOffset.TryParse(
+                session.Access?.ValidUntil, CultureInfo.InvariantCulture, DateTimeStyles.None, out var validUntil))
+            consentExpiresAt = validUntil;
+        else if (session.Access?.ValidUntil is { Length: > 0 } unparsed)
+            logger.LogWarning("Could not parse consent valid_until '{Value}'; falling back to the requested window.", unparsed);
+
+        return new EnableBankingSession(session.SessionId, accounts, consentExpiresAt);
     }
 
     public async Task<IReadOnlyList<EnableBankingTransaction>> GetTransactionsAsync(
@@ -105,6 +122,78 @@ public class EnableBankingClient(
                 skippedUnsettled, accountUid);
 
         return all;
+    }
+
+    public async Task<EnableBankingBalance?> GetBalanceAsync(string accountUid, CancellationToken ct = default)
+    {
+        var http = AuthenticatedClient();
+        var response = await http.GetFromJsonAsync<BalancesResponse>($"/accounts/{accountUid}/balances", ct);
+
+        var candidates = (response?.Balances ?? [])
+            .Select(ToBalance)
+            .OfType<EnableBankingBalance>()
+            .ToList();
+
+        if (candidates.Count == 0)
+        {
+            logger.LogInformation("Bank reported no readable balance for account {Account}.", accountUid);
+            return null;
+        }
+
+        // Prefer a booked balance, because transactions are imported from BOOK entries only
+        // (see IsBooked): a booked balance and the stored history then describe the same settled
+        // money, so comparing them is meaningful. An available balance answers a different
+        // question — it can fold in an overdraft facility and entries still in flight — so it is
+        // a fallback for banks that report nothing else, never a silent substitute.
+        //
+        // Among booked balances, take them in BookedBalanceTypes order rather than the bank's:
+        // a bank listing an interim figure before the closing one would otherwise decide for us.
+        var chosen = candidates
+                         .Where(b => b.IsBooked)
+                         .OrderBy(b => Array.IndexOf(BookedBalanceTypes, b.BalanceType ?? ""))
+                         .FirstOrDefault()
+                     ?? candidates[0];
+
+        if (!chosen.IsBooked)
+            logger.LogInformation(
+                "No booked balance for account {Account}; using {Type}, which may include unsettled entries.",
+                accountUid, chosen.BalanceType ?? "an untyped balance");
+
+        return chosen;
+    }
+
+    // Balance types that describe settled money, in the order we would rather have them. Anything
+    // outside this set (CLAV/ITAV available, XPCD expected, FWAV forward available) still counts
+    // as a balance, just not a booked one.
+    private static readonly string[] BookedBalanceTypes = ["CLBD", "ITBD", "PRCD"];
+
+    private static EnableBankingBalance? ToBalance(BalanceDto b)
+    {
+        // No amount means no balance. Skipping the entry rather than throwing keeps one odd
+        // balance in a bank's list from costing us the readable ones beside it.
+        if (b.BalanceAmount is null) return null;
+        if (!decimal.TryParse(b.BalanceAmount.Amount, NumberStyles.Number, CultureInfo.InvariantCulture, out var amount))
+            return null;
+
+        var type = string.IsNullOrWhiteSpace(b.BalanceType) ? null : b.BalanceType.Trim().ToUpperInvariant();
+        var isBooked = type is not null && BookedBalanceTypes.Contains(type);
+
+        // reference_date is a plain date in the API's examples, but last_change_date_time is a
+        // timestamp and some banks populate only that, so fall back to its date part rather than
+        // reporting a balance with no date at all.
+        DateOnly? referenceDate = null;
+        if (DateOnly.TryParse(b.ReferenceDate, CultureInfo.InvariantCulture, out var parsedDate))
+            referenceDate = parsedDate;
+        else if (DateTimeOffset.TryParse(
+                     b.LastChangeDateTime, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedStamp))
+            referenceDate = DateOnly.FromDateTime(parsedStamp.UtcDateTime);
+
+        return new EnableBankingBalance(
+            amount,
+            string.IsNullOrWhiteSpace(b.BalanceAmount.Currency) ? "DKK" : b.BalanceAmount.Currency,
+            type,
+            isBooked,
+            referenceDate);
     }
 
     // Treated as booked when the bank says so, and also when it says nothing at all: a missing

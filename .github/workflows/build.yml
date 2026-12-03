@@ -1,0 +1,97 @@
+# Compiles both halves of the app on every push and pull request.
+#
+# This repo had no CI at all, which is how two commits of backend code reached the default branch
+# without ever being compiled: the environment they were written in had no .NET SDK, and nothing
+# here built them either. A deploy was the first thing that would have found a syntax error.
+#
+# Deliberately build-only. There are no automated tests yet (see CLAUDE.md), and the verification
+# scripts under scripts/ need a running API and a SQL Server instance, so they belong in a
+# separate workflow with services rather than bolted on here. This one answers one question —
+# does it compile — which is the question that was going unanswered.
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+# A newer push to the same branch makes an in-flight run pointless, so cancel it rather than
+# paying for both.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (dotnet build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          # Matches the TargetFramework in Spiir.Api.csproj.
+          dotnet-version: '10.0.x'
+
+      # Restore separately so a package-resolution failure is distinguishable from a compile error
+      # in the log, instead of both arriving as "build failed".
+      - name: Restore
+        working-directory: backend/Spiir.Api
+        run: dotnet restore
+
+      - name: Build
+        working-directory: backend/Spiir.Api
+        run: dotnet build --no-restore --configuration Release
+
+  frontend:
+    name: Frontend (tsc + vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # ci, not install: the lockfile is the point of running this at all.
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+
+      # `npm run build` is `tsc -b && vite build`, so this type-checks as well as bundles.
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+
+  # The checks that need neither a database nor a running API. The rest of scripts/ does, and is
+  # left out rather than run against nothing and reported as passing.
+  checks:
+    name: Verification scripts (no API needed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+
+      - name: URL state conventions
+        run: node --experimental-strip-types scripts/verify-url-state.mjs
+
+      - name: Category colours
+        run: node --experimental-strip-types scripts/verify-category-colors.mjs

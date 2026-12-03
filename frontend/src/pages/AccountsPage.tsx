@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { getBankAccounts, deleteBankAccount, renameBankAccount, importCsv, syncAll, type BankAccount, type ImportCsvResult } from '../api/accounts'
+import { getBankAccounts, deleteBankAccount, renameBankAccount, importCsv, syncAll, refreshBalance, type BankAccount, type ImportCsvResult, type SyncFailure } from '../api/accounts'
 import { recategorize } from '../api/transactions'
 import { syncDefaultCategories, clearLearnedRules } from '../api/categories'
 import { DuplicatesDialog } from '../components/DuplicatesDialog'
@@ -17,6 +17,7 @@ export function AccountsPage() {
   // Every maintenance action reports the same shape of result — "here's what changed" — so they
   // share one banner rather than each owning a slot that's empty most of the time.
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [syncFailures, setSyncFailures] = useState<SyncFailure[]>([])
   const [findingDuplicates, setFindingDuplicates] = useState(false)
 
   const accountNameById = new Map(accounts.map((a) => [a.id, a.name]))
@@ -39,8 +40,14 @@ export function AccountsPage() {
     onSuccess: (result) => {
       refreshAll()
       setStatusMessage(result.message)
+      // Per-account reasons, kept out of the neutral status banner: a refused bank is not the
+      // same kind of news as "added 12 transactions", and the old code showed neither.
+      setSyncFailures(result.failures ?? [])
     },
-    onError: () => setStatusMessage('Sync failed. Please try again.'),
+    onError: () => {
+      setStatusMessage('Sync failed. Please try again.')
+      setSyncFailures([])
+    },
   })
 
   // Sync defaults first, then recategorize — new categories are useless to the engine until they
@@ -84,6 +91,37 @@ export function AccountsPage() {
       />
 
       {statusMessage && <Notice onDismiss={() => setStatusMessage(null)}>{statusMessage}</Notice>}
+
+      {/* Kept out of the neutral status Notice above: a refused bank is not the same kind of news
+          as "added 12 transactions", and before this neither was shown at all. */}
+      {syncFailures.length > 0 && (
+        <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300" role="alert">
+          <div className="flex items-start justify-between gap-3">
+            <p className="font-medium">
+              {syncFailures.length} account{syncFailures.length === 1 ? '' : 's'} did not sync
+            </p>
+            <button
+              onClick={() => setSyncFailures([])}
+              className="shrink-0 px-1 text-red-400 hover:text-red-200"
+              aria-label="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+            {syncFailures.map((f) => (
+              <li key={f.accountId}>
+                <span className="font-medium">{f.name}</span> — {f.reason}
+              </li>
+            ))}
+          </ul>
+          {syncFailures.some((f) => f.consentExpired) && (
+            <Link to="/accounts/connect" className={`${BUTTON_SMALL} mt-2`}>
+              Reconnect bank
+            </Link>
+          )}
+        </div>
+      )}
 
       {isLoading ? (
         <Spinner large />
@@ -174,6 +212,124 @@ export function AccountsPage() {
   )
 }
 
+// How many days ahead of expiry to start warning. Banks generally serve full transaction history
+// only shortly after consent is granted, so a lapse noticed after the fact costs history that
+// can't be re-fetched — the warning has to arrive with time to act on it.
+const CONSENT_WARNING_DAYS = 14
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+type ConsentState =
+  | { kind: 'unknown' }
+  | { kind: 'expired' }
+  | { kind: 'expiring'; days: number }
+  | { kind: 'ok'; days: number }
+
+// 'Expired' from the server wins over the date: it is written when a bank actually refused a
+// read, which happens before the recorded expiry if the consent was revoked or the bank password
+// changed. An account with no recorded consent reports 'unknown' rather than 'ok', because not
+// knowing is not the same as being fine.
+function consentState(account: BankAccount): ConsentState {
+  if (account.consentStatus === 'Expired') return { kind: 'expired' }
+  if (!account.consentExpiresAt) return { kind: 'unknown' }
+
+  const days = Math.floor((new Date(account.consentExpiresAt).getTime() - Date.now()) / DAY_MS)
+  if (days < 0) return { kind: 'expired' }
+  if (days <= CONSENT_WARNING_DAYS) return { kind: 'expiring', days }
+  return { kind: 'ok', days }
+}
+
+// Shown only when there is something to say. A healthy consent with weeks left gets no badge —
+// a row that always carries a status trains you to stop reading it.
+function ConsentBadge({ account }: { account: BankAccount }) {
+  const state = consentState(account)
+  if (state.kind === 'ok') return null
+
+  if (state.kind === 'unknown') {
+    return (
+      <p className="text-xs text-slate-400" title="This account was connected before consent expiry was recorded, so its expiry date is unknown. Reconnecting records it.">
+        Consent expiry unknown
+      </p>
+    )
+  }
+
+  if (state.kind === 'expired') {
+    return (
+      <p className="mt-1 text-xs font-medium text-red-300">
+        Bank consent expired — transactions will not sync until you{' '}
+        <Link to="/accounts/connect" className="underline underline-offset-2 hover:text-red-200">reconnect</Link>.
+      </p>
+    )
+  }
+
+  return (
+    <p className="mt-1 text-xs font-medium text-amber-300">
+      Bank consent expires in {state.days} day{state.days === 1 ? '' : 's'} —{' '}
+      <Link to="/accounts/connect" className="underline underline-offset-2 hover:text-amber-200">reconnect</Link> before
+      it lapses to keep syncing.
+    </p>
+  )
+}
+
+// Balance types that describe settled money. The rest (available, expected, forward) can fold in
+// an overdraft facility or entries still in flight, so the row says which kind it is holding
+// rather than letting one stand in for the other.
+const BOOKED_BALANCE_TYPES = ['CLBD', 'ITBD', 'PRCD']
+
+const BALANCE_TYPE_LABELS: Record<string, string> = {
+  CLBD: 'Booked',
+  ITBD: 'Booked (interim)',
+  PRCD: 'Booked (previous close)',
+  CLAV: 'Available',
+  ITAV: 'Available (interim)',
+  XPCD: 'Expected',
+  FWAV: 'Forward available',
+}
+
+// The bank's own balance, shown with the two things that decide what it is worth: which balance
+// it is, and what moment it describes. A bare number here would read as "this is in the account
+// right now", which it can only honestly claim just after a sync.
+function AccountBalance({ account }: { account: BankAccount }) {
+  if (account.balance === null || account.balance === undefined) {
+    return <p className="text-xs text-slate-400">Balance not read yet — sync or refresh to fetch it</p>
+  }
+
+  const type = account.balanceType ?? ''
+  const isBooked = BOOKED_BALANCE_TYPES.includes(type)
+  const typeLabel = BALANCE_TYPE_LABELS[type] ?? (type || 'Balance')
+
+  // The reference date is what the figure describes; the fetch time is only how fresh our copy
+  // is. Prefer the former and fall back to the latter, because one of them is always the honest
+  // answer to "as at when?".
+  const asOf = account.balanceReferenceDate ?? account.balanceFetchedAt ?? null
+
+  const amount = account.balance.toLocaleString('da-DK', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
+  const currency = account.balanceCurrency ?? account.currency
+
+  return (
+    <p className="mt-1 text-sm">
+      <span className={`font-semibold tabular-nums ${account.balance < 0 ? 'text-red-400' : 'text-slate-100'}`}>
+        {amount} {currency}
+      </span>
+      <span className="ml-2 text-xs text-slate-400">
+        {typeLabel}
+        {!isBooked && type && ' — may include unsettled entries'}
+        {asOf && ` · as at ${new Date(asOf).toLocaleDateString('da-DK')}`}
+      </span>
+      {/* A balance reported in a currency other than the account's is a real difference, not a
+          display quirk, so it is called out rather than quietly formatted away. */}
+      {account.balanceCurrency && account.balanceCurrency !== account.currency && (
+        <span className="ml-2 text-xs text-amber-300">
+          reported in {account.balanceCurrency}, account is {account.currency}
+        </span>
+      )}
+    </p>
+  )
+}
+
 function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onDelete: () => void; deleting: boolean }) {
   const qc = useQueryClient()
   const [editing, setEditing] = useState(false)
@@ -181,6 +337,24 @@ function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onD
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [importResult, setImportResult] = useState<ImportCsvResult | null>(null)
   const [importError, setImportError] = useState<string | null>(null)
+  const [balanceError, setBalanceError] = useState<string | null>(null)
+
+  const { mutate: doRefreshBalance, isPending: refreshingBalance } = useMutation({
+    mutationFn: () => refreshBalance(account.id),
+    onSuccess: () => {
+      setBalanceError(null)
+      qc.invalidateQueries({ queryKey: ['accounts'] })
+      // The net worth entry form prefills from this balance, so a fresh figure should reach it
+      // without a reload.
+      qc.invalidateQueries({ queryKey: ['networth-entry'] })
+    },
+    onError: (err: unknown) => {
+      setBalanceError(
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+          ?? 'Could not read the balance from the bank.',
+      )
+    },
+  })
 
   const { mutate: doRename, isPending: renaming } = useMutation({
     mutationFn: (newName: string) => renameBankAccount(account.id, newName),
@@ -257,6 +431,8 @@ function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onD
               ? `Last synced ${new Date(account.lastSyncedAt).toLocaleDateString('da-DK')}`
               : 'Never synced'}
           </p>
+          <AccountBalance account={account} />
+          <ConsentBadge account={account} />
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <input
@@ -273,6 +449,14 @@ function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onD
           >
             Transactions
           </Link>
+          <button
+            onClick={() => doRefreshBalance()}
+            disabled={refreshingBalance}
+            className={BUTTON_SMALL}
+            title="Ask the bank for this account's balance now"
+          >
+            {refreshingBalance ? 'Reading…' : 'Refresh balance'}
+          </button>
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={importing}
@@ -305,6 +489,11 @@ function AccountRow({ account, onDelete, deleting }: { account: BankAccount; onD
       {importError && (
         <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert">
           {importError}
+        </div>
+      )}
+      {balanceError && (
+        <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert">
+          {balanceError}
         </div>
       )}
     </div>

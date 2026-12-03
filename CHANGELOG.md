@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+
 - **A sync that failed completely looked exactly like one that found nothing new.** Each account's
   exception was logged server-side and then dropped, so `POST /sync` answered `"Synced 0
   account(s), added 0 transaction(s)"` whether the bank had refused every read or there was simply
@@ -19,67 +20,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   three zero cases sharing one sentence. Each now says which it was, since "too soon to ask again"
   and "the connection is dead" call for opposite responses.
 
-### Added
-- **Bank consent expiry is tracked instead of guessed at.** A PSD2 consent is granted for a fixed
-  window — this app asks for 90 days — after which the bank refuses everything. Nothing recorded
-  that: the consent's `valid_until` was never stored, the session id from `POST /sessions` was
-  thrown away, and `RequisitionStatus.Expired` sat in the enum without a single line of code
-  assigning it. `Schema/0014_ConsentTracking.sql` adds `Requisitions.SessionId` and
-  `ConsentExpiresAt` plus `BankAccounts.RequisitionId`, and the accounts page now warns 14 days
-  ahead, or says the consent has expired and links to reconnect.
-  - **The expiry is read from the session, not from what we asked for.** A bank is free to grant a
-    shorter window, and a recorded date outliving the real one is the one kind of wrong that keeps
-    a reassuring badge up while every sync fails. The requested window is only the fallback for a
-    bank that reports none.
-  - **A refusal is told apart from an outage** (`ConsentFailure`). Only 401/403 counts as a lapsed
-    consent; a 400 does not, because Enable Banking also uses it for malformed requests and
-    sending someone off to reconnect over our own bug costs them history — banks generally serve
-    full history only shortly after consent is granted. Sync and `refresh-balance` share the
-    check, so whichever runs first records the lapse and both say the same thing about it.
-  - **`Expired` only ever replaces `Linked`**, so re-running a failing sync doesn't rewrite the row
-    each time, and a Pending or Failed connection isn't overwritten mid-sync.
-  - **Reconnecting re-links the accounts it already has.** Finalize returns the same account uids,
-    and the old code skipped them outright — which left a freshly reconnected account pointing at
-    the dead consent, still badged expired and still failing to sync. It now re-links them to the
-    new connection and reports how many, since a reconnect legitimately creates zero new accounts.
-  - An account connected before any of this reports "consent expiry unknown" rather than looking
-    healthy, because not knowing and being fine are different facts.
-- **The bank's own account balance.** Until now the app could not say what was actually in an
-  account. Every "balance" on screen was `GetNetBalanceAsync` — a running sum of the transactions
-  we hold — which is only ever as complete as the history the bank agreed to serve, hence the
-  dashboard's "net balance (tracked)" and the net worth form calling its prefill a suggestion.
-  `0007_NetWorth.sql` had already named the right authority ("the bank's own balance is the
-  authority, not our running total"); there was no column to put it in. Now there is:
-  `IEnableBankingClient.GetBalanceAsync` reads `GET /accounts/{uid}/balances` and the figure is
-  stored on `BankAccounts` (`Schema/0013_AccountBalances.sql`), shown on the accounts page, and
-  used to prefill the monthly net worth entry.
-  - **Booked, not available, where the bank offers both.** An account reports several balances at
-    once and they answer different questions: a booked balance (`CLBD`/`ITBD`/`PRCD`) counts
-    settled money, while an available one can fold in an overdraft facility and entries still in
-    flight. Booked is preferred because transactions are imported from `BOOK` entries only, so the
-    balance and the stored history then describe the same money. Among booked figures the choice
-    follows our own preference order rather than the bank's listing order, so a bank putting an
-    interim balance first can't decide for us. An available balance is used only when nothing else
-    is reported, and is labelled as such rather than quietly standing in.
-  - **Two dates, because they disagree.** `BalanceReferenceDate` is the date the bank says the
-    figure describes; `BalanceFetchedAt` is when we read it. A single "as of" would let a figure
-    fetched this morning that describes yesterday be presented as current, which is the whole
-    failure this feature exists to avoid. Every place a balance is shown shows its date.
-  - **Kept inside the PSD2 budget.** A balance read is a second AISP access charged against the
-    same ~4/day unattended cap as the transaction fetch beside it, so sync reads balances on a
-    12-hour gap rather than doubling the cost of every 5-hour sync. `POST
-    /accounts/{id}/refresh-balance` deliberately has no gap: the cap governs polling with nobody
-    present, and that request is the account holder asking. A balance failure is caught separately
-    from the sync so it cannot cost the transactions just imported, and a failed read leaves the
-    previous figure and its timestamp alone — turning a stale balance into no balance is worse.
-  - **Net worth suggestions only use the balance when it describes the month being recorded.** The
-    entry form is normally opened on the 5th to record the month just finished, and a balance read
-    on 5 November is not October's closing balance — a salary and a rent payment have landed since.
-    So the bank figure is offered only when its own date falls inside the month (true when the
-    account was synced at month end) and the transaction sum, computed as at month end, is used
-    otherwise. The form says which source it used; the recorded snapshot still always wins.
-
-### Fixed
 - **A failed load was reported as having no data.** With the API down, the dashboard said "No
   transactions yet, connect a bank" and the month view showed a spinner forever; the category, flow
   and drill-down pages said there was nothing to show. Every page now has a distinct failed state
@@ -170,7 +110,118 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   could ever finish, so `ProtectedRoute`'s `isLoading` state never cleared. Fixed by rejecting
   immediately when the failing request is the refresh call itself.
 
+Found and fixed during the first real `azd up` against this infrastructure — kept here since none
+of these were visible from `azd provision --preview` or local testing, and most cost real debugging
+time:
+
+- **azd 1.31.1 crashes (`nil pointer dereference` in `ImportManager.ServiceStable`) if a
+  Docker-based service has no `language` field in `azure.yaml`.** Valid per azd's own docs, but
+  not in this version. Fixed by adding `language: dotnet` to the `api` service.
+- **`azd auth login` silently authenticated against the wrong Entra tenant** (the account's
+  default/home tenant, where it's a disabled guest) instead of the tenant hosting the target
+  subscription, failing with `AADSTS500571`. Fixed with `azd auth login --tenant-id <correct-tenant>`
+  and by pinning `AZURE_TENANT_ID` in the azd environment.
+- **`azd deploy`'s PATCH for Container Apps doesn't preserve the existing `secrets` array** —
+  Azure Container Apps' `properties.configuration` isn't deep-merged on PATCH, so any partial
+  update (image swap, `az containerapp registry set`, even `az containerapp update --image`) that
+  doesn't explicitly resubmit `secrets` clears them, and the app then fails to start
+  (`ContainerAppSecretRefNotFound`) even though the secrets are still referenced by the container's
+  env vars. Worked around by submitting a single full-spec `az containerapp update --yaml`
+  covering image, registry, and secrets together.
+- **`main.bicep` originally emitted a `SERVICE_WEB_NAME` output** (matching the convention the
+  mandated `grant-sql-access` script expects), but in this app's topology "web" is the Static Web
+  App frontend (no DB access, no identity) while "api" (the Container App) is what actually needs
+  the SQL grant — and the script prefers `SERVICE_WEB_NAME` over `SERVICE_API_NAME` when both are
+  set. That silently pointed the grant at the wrong (nonexistent) principal. Fixed by not emitting
+  `SERVICE_WEB_NAME` at all (see the comment in `main.bicep`) and exposing the SWA name as
+  `STATIC_WEB_APP_NAME` instead.
+- **IP self-detection in `postprovision.ps1` used `Invoke-RestMethod -Uri https://ifconfig.me`**,
+  which returns an HTML page (not plain text) to non-browser clients in some cases — the whole page
+  then got passed as `--start-ip-address`, blowing past the Windows command-line length limit.
+  Switched both `postprovision.sh`/`.ps1` to `https://api.ipify.org`, which always returns a bare
+  IP, plus an explicit regex validation before use.
+- **`az extension add --name rdbms-connect` failed on this machine** (`Cannot import
+  'setuptools.build_meta'` inside Azure CLI's bundled Python) — an environment issue with this
+  machine's Azure CLI Python install, unrelated to this repo. Worked around for this deployment by
+  granting SQL data-plane access directly via `Microsoft.Data.SqlClient` (`Authentication=Active
+  Directory Default`, using the already-authenticated `az` CLI credential) instead of `az sql db
+  query`. `scripts/grant-sql-access.{sh,ps1}` are unchanged (still the mandated az-CLI-based
+  approach) since the failure is local-machine-specific, not a bug in the scripts.
+- **Key Vault secrets with an empty-string value make the whole Container App revision fail to
+  start.** `GOCARDLESS_SECRET_ID`/`_KEY`/`ANTHROPIC_API_KEY` were left as `''` (deliberately, as
+  unconfigured stubs), and Azure Container Apps refuses to sync a Key-Vault-sourced secret whose
+  value resolves to an empty string (`"no secret value was returned"`) — blocking *all* declared
+  secrets, not just the empty one, so the container never started. Fixed by defaulting these three
+  parameters to the placeholder `'not-configured'` instead of `''` in `main.bicep` and
+  `main.parameters.json`. Safe to leave as-is: the app already wraps both integrations in broad
+  try/catch that treats any failure (including a 401 from a placeholder key) as "not configured."
+- **No registry/identity link existed on the Container App at all** (`properties.configuration.
+  registries` was `null`) after the first failed `azd deploy` — the two-phase Bicep pattern's
+  "azd deploy configures this automatically" assumption didn't hold once `azd deploy` itself
+  started failing partway through. Fixed as part of the full-spec `az containerapp update --yaml`
+  above, which now explicitly sets `registries: [{ server: ..., identity: system }]`.
+
 ### Added
+
+- **Bank consent expiry is tracked instead of guessed at.** A PSD2 consent is granted for a fixed
+  window — this app asks for 90 days — after which the bank refuses everything. Nothing recorded
+  that: the consent's `valid_until` was never stored, the session id from `POST /sessions` was
+  thrown away, and `RequisitionStatus.Expired` sat in the enum without a single line of code
+  assigning it. `Schema/0014_ConsentTracking.sql` adds `Requisitions.SessionId` and
+  `ConsentExpiresAt` plus `BankAccounts.RequisitionId`, and the accounts page now warns 14 days
+  ahead, or says the consent has expired and links to reconnect.
+  - **The expiry is read from the session, not from what we asked for.** A bank is free to grant a
+    shorter window, and a recorded date outliving the real one is the one kind of wrong that keeps
+    a reassuring badge up while every sync fails. The requested window is only the fallback for a
+    bank that reports none.
+  - **A refusal is told apart from an outage** (`ConsentFailure`). Only 401/403 counts as a lapsed
+    consent; a 400 does not, because Enable Banking also uses it for malformed requests and
+    sending someone off to reconnect over our own bug costs them history — banks generally serve
+    full history only shortly after consent is granted. Sync and `refresh-balance` share the
+    check, so whichever runs first records the lapse and both say the same thing about it.
+  - **`Expired` only ever replaces `Linked`**, so re-running a failing sync doesn't rewrite the row
+    each time, and a Pending or Failed connection isn't overwritten mid-sync.
+  - **Reconnecting re-links the accounts it already has.** Finalize returns the same account uids,
+    and the old code skipped them outright — which left a freshly reconnected account pointing at
+    the dead consent, still badged expired and still failing to sync. It now re-links them to the
+    new connection and reports how many, since a reconnect legitimately creates zero new accounts.
+  - An account connected before any of this reports "consent expiry unknown" rather than looking
+    healthy, because not knowing and being fine are different facts.
+- **The bank's own account balance.** Until now the app could not say what was actually in an
+  account. Every "balance" on screen was `GetNetBalanceAsync` — a running sum of the transactions
+  we hold — which is only ever as complete as the history the bank agreed to serve, hence the
+  dashboard's "net balance (tracked)" and the net worth form calling its prefill a suggestion.
+  `0007_NetWorth.sql` had already named the right authority ("the bank's own balance is the
+  authority, not our running total"); there was no column to put it in. Now there is:
+  `IEnableBankingClient.GetBalanceAsync` reads `GET /accounts/{uid}/balances` and the figure is
+  stored on `BankAccounts` (`Schema/0013_AccountBalances.sql`), shown on the accounts page, and
+  used to prefill the monthly net worth entry.
+  - **Booked, not available, where the bank offers both.** An account reports several balances at
+    once and they answer different questions: a booked balance (`CLBD`/`ITBD`/`PRCD`) counts
+    settled money, while an available one can fold in an overdraft facility and entries still in
+    flight. Booked is preferred because transactions are imported from `BOOK` entries only, so the
+    balance and the stored history then describe the same money. Among booked figures the choice
+    follows our own preference order rather than the bank's listing order, so a bank putting an
+    interim balance first can't decide for us. An available balance is used only when nothing else
+    is reported, and is labelled as such rather than quietly standing in.
+  - **Two dates, because they disagree.** `BalanceReferenceDate` is the date the bank says the
+    figure describes; `BalanceFetchedAt` is when we read it. A single "as of" would let a figure
+    fetched this morning that describes yesterday be presented as current, which is the whole
+    failure this feature exists to avoid. Every place a balance is shown shows its date.
+  - **Kept inside the PSD2 budget.** A balance read is a second AISP access charged against the
+    same ~4/day unattended cap as the transaction fetch beside it, so sync reads balances on a
+    12-hour gap rather than doubling the cost of every 5-hour sync. `POST
+    /accounts/{id}/refresh-balance` deliberately has no gap: the cap governs polling with nobody
+    present, and that request is the account holder asking. A balance failure is caught separately
+    from the sync so it cannot cost the transactions just imported, and a failed read leaves the
+    previous figure and its timestamp alone — turning a stale balance into no balance is worse.
+  - **Net worth suggestions only use the balance when it describes the month being recorded.** The
+    entry form is normally opened on the 5th to record the month just finished, and a balance read
+    on 5 November is not October's closing balance — a salary and a rent payment have landed since.
+    So the bank figure is offered only when its own date falls inside the month (true when the
+    account was synced at month end) and the transaction sum, computed as at month end, is used
+    otherwise. The form says which source it used; the recorded snapshot still always wins.
+
 - **Expected balance at month end** on the month view, for whichever accounts are selected: the
   tracked balance now, plus the income a typical month still has to bring, minus the bills still to
   come, minus everyday spending at its usual pace for the days left. It is only as good as the
@@ -218,6 +269,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   React Router's client-side routes (`/login`, `/dashboard`, etc.) don't 404 on direct load.
 
 ### Changed
+
 - **One app rather than two.** Login, accounts, bank connection, account transactions and the legal
   pages were on a light theme and everything else dark; all are now on the dark surfaces the chart
   palette was validated against. A shared `AppLayout` gives every signed-in page the same navigation:
@@ -289,59 +341,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   path every repository already uses successfully, tracked via a hand-rolled `SchemaVersions`
   table. `dbup-sqlserver` package reference removed.
 
-### Fixed
-
-Found and fixed during the first real `azd up` against this infrastructure — kept here since none
-of these were visible from `azd provision --preview` or local testing, and most cost real debugging
-time:
-
-- **azd 1.31.1 crashes (`nil pointer dereference` in `ImportManager.ServiceStable`) if a
-  Docker-based service has no `language` field in `azure.yaml`.** Valid per azd's own docs, but
-  not in this version. Fixed by adding `language: dotnet` to the `api` service.
-- **`azd auth login` silently authenticated against the wrong Entra tenant** (the account's
-  default/home tenant, where it's a disabled guest) instead of the tenant hosting the target
-  subscription, failing with `AADSTS500571`. Fixed with `azd auth login --tenant-id <correct-tenant>`
-  and by pinning `AZURE_TENANT_ID` in the azd environment.
-- **`azd deploy`'s PATCH for Container Apps doesn't preserve the existing `secrets` array** —
-  Azure Container Apps' `properties.configuration` isn't deep-merged on PATCH, so any partial
-  update (image swap, `az containerapp registry set`, even `az containerapp update --image`) that
-  doesn't explicitly resubmit `secrets` clears them, and the app then fails to start
-  (`ContainerAppSecretRefNotFound`) even though the secrets are still referenced by the container's
-  env vars. Worked around by submitting a single full-spec `az containerapp update --yaml`
-  covering image, registry, and secrets together.
-- **`main.bicep` originally emitted a `SERVICE_WEB_NAME` output** (matching the convention the
-  mandated `grant-sql-access` script expects), but in this app's topology "web" is the Static Web
-  App frontend (no DB access, no identity) while "api" (the Container App) is what actually needs
-  the SQL grant — and the script prefers `SERVICE_WEB_NAME` over `SERVICE_API_NAME` when both are
-  set. That silently pointed the grant at the wrong (nonexistent) principal. Fixed by not emitting
-  `SERVICE_WEB_NAME` at all (see the comment in `main.bicep`) and exposing the SWA name as
-  `STATIC_WEB_APP_NAME` instead.
-- **IP self-detection in `postprovision.ps1` used `Invoke-RestMethod -Uri https://ifconfig.me`**,
-  which returns an HTML page (not plain text) to non-browser clients in some cases — the whole page
-  then got passed as `--start-ip-address`, blowing past the Windows command-line length limit.
-  Switched both `postprovision.sh`/`.ps1` to `https://api.ipify.org`, which always returns a bare
-  IP, plus an explicit regex validation before use.
-- **`az extension add --name rdbms-connect` failed on this machine** (`Cannot import
-  'setuptools.build_meta'` inside Azure CLI's bundled Python) — an environment issue with this
-  machine's Azure CLI Python install, unrelated to this repo. Worked around for this deployment by
-  granting SQL data-plane access directly via `Microsoft.Data.SqlClient` (`Authentication=Active
-  Directory Default`, using the already-authenticated `az` CLI credential) instead of `az sql db
-  query`. `scripts/grant-sql-access.{sh,ps1}` are unchanged (still the mandated az-CLI-based
-  approach) since the failure is local-machine-specific, not a bug in the scripts.
-- **Key Vault secrets with an empty-string value make the whole Container App revision fail to
-  start.** `GOCARDLESS_SECRET_ID`/`_KEY`/`ANTHROPIC_API_KEY` were left as `''` (deliberately, as
-  unconfigured stubs), and Azure Container Apps refuses to sync a Key-Vault-sourced secret whose
-  value resolves to an empty string (`"no secret value was returned"`) — blocking *all* declared
-  secrets, not just the empty one, so the container never started. Fixed by defaulting these three
-  parameters to the placeholder `'not-configured'` instead of `''` in `main.bicep` and
-  `main.parameters.json`. Safe to leave as-is: the app already wraps both integrations in broad
-  try/catch that treats any failure (including a 401 from a placeholder key) as "not configured."
-- **No registry/identity link existed on the Container App at all** (`properties.configuration.
-  registries` was `null`) after the first failed `azd deploy` — the two-phase Bicep pattern's
-  "azd deploy configures this automatically" assumption didn't hold once `azd deploy` itself
-  started failing partway through. Fixed as part of the full-spec `az containerapp update --yaml`
-  above, which now explicitly sets `registries: [{ server: ..., identity: system }]`.
-
 ### Removed
+
 - EF Core (`Microsoft.EntityFrameworkCore.Sqlite`/`.Design`), `AppDbContext`,
   `AppDbContextFactory`, and the `Migrations/` folder.
